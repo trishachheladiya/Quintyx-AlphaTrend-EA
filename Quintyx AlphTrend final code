@@ -1,0 +1,257 @@
+//+------------------------------------------------------------------+
+//| Quintyx AlphaTrend EA                                  
+//|  MetaTrader 5               
+//+------------------------------------------------------------------+
+#property strict
+#property version   "1.00"
+#property description "Signals are evaluated on confirmed closed bars; exits use TP or opposite EMA crossover only."
+
+#include <Trade/Trade.mqh>
+
+CTrade trade;
+
+//--- Inputs requested for the 1-hour EMA crossover strategy
+input double          LotSize          = 0.01;       // Fixed order volume
+input int             FastEmaLength    = 20;         // Fast EMA Length
+input int             SlowEmaLength    = 75;         // Slow EMA Length
+input int             TakeProfitPoints = 8000;       // Take Profit Points (syminfo.mintick equivalent)
+input ENUM_TIMEFRAMES SignalTimeframe  = PERIOD_H1;  // Recommended chart timeframe: 1 hour
+input ulong           MagicNumber      = 200758;     // EA magic number
+input uint            DeviationPoints  = 20;         // Maximum slippage/deviation in points
+
+//--- Indicator handles
+int fastEmaHandle = INVALID_HANDLE;
+int slowEmaHandle = INVALID_HANDLE;
+
+datetime lastProcessedBarTime = 0;
+
+//+------------------------------------------------------------------+
+//| Return the MT5 equivalent of Pine's syminfo.mintick.              |
+//+------------------------------------------------------------------+
+double Mintick()
+{
+   double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   if(tickSize <= 0.0)
+      tickSize = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
+
+   return tickSize;
+}
+
+//+------------------------------------------------------------------+
+//| Normalize a price to the symbol tick size.                        |
+//+------------------------------------------------------------------+
+double NormalizeToTick(const double price)
+{
+   const double tickSize = Mintick();
+   if(tickSize <= 0.0)
+      return NormalizeDouble(price, _Digits);
+
+   return NormalizeDouble(MathRound(price / tickSize) * tickSize, _Digits);
+}
+
+//+------------------------------------------------------------------+
+//| Return signed managed position volume: BUY positive, SELL negative.|
+//+------------------------------------------------------------------+
+double ManagedPositionSize()
+{
+   double signedVolume = 0.0;
+
+   for(int i = PositionsTotal() - 1; i >= 0; --i)
+   {
+      const ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !PositionSelectByTicket(ticket))
+         continue;
+
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != MagicNumber)
+         continue;
+
+      const double volume = PositionGetDouble(POSITION_VOLUME);
+      const ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+
+      if(type == POSITION_TYPE_BUY)
+         signedVolume += volume;
+      else if(type == POSITION_TYPE_SELL)
+         signedVolume -= volume;
+   }
+
+   return signedVolume;
+}
+
+//+------------------------------------------------------------------+
+//| Close all managed positions of one side.                          |
+//+------------------------------------------------------------------+
+bool CloseManagedPositions(const ENUM_POSITION_TYPE sideToClose)
+{
+   bool allClosed = true;
+
+   for(int i = PositionsTotal() - 1; i >= 0; --i)
+   {
+      const ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !PositionSelectByTicket(ticket))
+         continue;
+
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != MagicNumber)
+         continue;
+
+      if((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) != sideToClose)
+         continue;
+
+      if(!trade.PositionClose(ticket))
+      {
+         PrintFormat("Failed to close position #%I64u. Retcode=%u", ticket, trade.ResultRetcode());
+         allClosed = false;
+      }
+   }
+
+   return allClosed;
+}
+
+//+------------------------------------------------------------------+
+//| Keep TP equal to entry average +/- TakeProfitPoints * mintick.    |
+//+------------------------------------------------------------------+
+void ApplyTakeProfits()
+{
+   const double takeProfitDistance = TakeProfitPoints * Mintick();
+   const double tolerance = MathMax(Mintick(), SymbolInfoDouble(_Symbol, SYMBOL_POINT)) * 0.5;
+
+   for(int i = PositionsTotal() - 1; i >= 0; --i)
+   {
+      const ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !PositionSelectByTicket(ticket))
+         continue;
+
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != MagicNumber)
+         continue;
+
+      const ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+      const double entryPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+      const double currentSl = PositionGetDouble(POSITION_SL);
+      const double currentTp = PositionGetDouble(POSITION_TP);
+
+      double targetTp = 0.0;
+      if(type == POSITION_TYPE_BUY)
+         targetTp = NormalizeToTick(entryPrice + takeProfitDistance);
+      else if(type == POSITION_TYPE_SELL)
+         targetTp = NormalizeToTick(entryPrice - takeProfitDistance);
+      else
+         continue;
+
+      if(MathAbs(currentTp - targetTp) > tolerance || currentSl != 0.0)
+      {
+         if(!trade.PositionModify(ticket, 0.0, targetTp))
+            PrintFormat("Failed to update TP for position #%I64u. Retcode=%u", ticket, trade.ResultRetcode());
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Process one newly confirmed signal bar.                           |
+//+------------------------------------------------------------------+
+void ProcessClosedBarSignal()
+{
+   // Pine's ta.crossover/ta.crossunder on a confirmed bar:
+   // current confirmed bar is shift 1, previous confirmed bar is shift 2.
+   double fastCurrent[1], fastPrevious[1], slowCurrent[1], slowPrevious[1];
+
+   if(CopyBuffer(fastEmaHandle, 0, 1, 1, fastCurrent) != 1 ||
+      CopyBuffer(fastEmaHandle, 0, 2, 1, fastPrevious) != 1 ||
+      CopyBuffer(slowEmaHandle, 0, 1, 1, slowCurrent) != 1 ||
+      CopyBuffer(slowEmaHandle, 0, 2, 1, slowPrevious) != 1)
+   {
+      Print("Not enough EMA data yet.");
+      return;
+   }
+
+   const bool buySignal = (fastCurrent[0] > slowCurrent[0] && fastPrevious[0] <= slowPrevious[0]);
+   const bool sellSignal = (fastCurrent[0] < slowCurrent[0] && fastPrevious[0] >= slowPrevious[0]);
+   const double positionSize = ManagedPositionSize();
+
+   if(buySignal && positionSize <= 0.0)
+   {
+      CloseManagedPositions(POSITION_TYPE_SELL);
+
+      if(ManagedPositionSize() <= 0.0)
+      {
+         if(!trade.Buy(LotSize, _Symbol, 0.0, 0.0, 0.0, "EMA BUY"))
+            PrintFormat("BUY order failed. Retcode=%u", trade.ResultRetcode());
+      }
+   }
+
+   if(sellSignal && positionSize >= 0.0)
+   {
+      CloseManagedPositions(POSITION_TYPE_BUY);
+
+      if(ManagedPositionSize() >= 0.0)
+      {
+         if(!trade.Sell(LotSize, _Symbol, 0.0, 0.0, 0.0, "EMA SELL"))
+            PrintFormat("SELL order failed. Retcode=%u", trade.ResultRetcode());
+      }
+   }
+
+   ApplyTakeProfits();
+}
+
+//+------------------------------------------------------------------+
+//| Expert initialization function.                                   |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   if(FastEmaLength < 1 || SlowEmaLength < 1 || TakeProfitPoints < 1 || LotSize <= 0.0)
+   {
+      Print("Invalid input. EMA lengths, TP points, and lot size must be positive.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+
+   trade.SetExpertMagicNumber(MagicNumber);
+   trade.SetDeviationInPoints(DeviationPoints);
+   trade.SetTypeFillingBySymbol(_Symbol);
+
+   fastEmaHandle = iMA(_Symbol, SignalTimeframe, FastEmaLength, 0, MODE_EMA, PRICE_CLOSE);
+   slowEmaHandle = iMA(_Symbol, SignalTimeframe, SlowEmaLength, 0, MODE_EMA, PRICE_CLOSE);
+
+   if(fastEmaHandle == INVALID_HANDLE || slowEmaHandle == INVALID_HANDLE)
+   {
+      Print("Failed to create EMA indicator handles.");
+      return INIT_FAILED;
+   }
+
+   lastProcessedBarTime = iTime(_Symbol, SignalTimeframe, 0);
+
+   return INIT_SUCCEEDED;
+}
+
+//+------------------------------------------------------------------+
+//| Expert deinitialization function.                                 |
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+{
+   if(fastEmaHandle != INVALID_HANDLE)
+      IndicatorRelease(fastEmaHandle);
+
+   if(slowEmaHandle != INVALID_HANDLE)
+      IndicatorRelease(slowEmaHandle);
+}
+
+//+------------------------------------------------------------------+
+//| Expert tick function.                                             |
+//+------------------------------------------------------------------+
+void OnTick()
+{
+   ApplyTakeProfits();
+
+   const datetime currentBarTime = iTime(_Symbol, SignalTimeframe, 0);
+   if(currentBarTime == 0 || currentBarTime == lastProcessedBarTime)
+      return;
+
+   lastProcessedBarTime = currentBarTime;
+   ProcessClosedBarSignal();
+}
